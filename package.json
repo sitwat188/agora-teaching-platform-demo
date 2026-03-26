@@ -1,0 +1,14 @@
+{
+  "name": "agora-teaching-platform-demo",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Agora RTC + RTM online teaching demo (React + Express)",
+  "scripts": {
+    "install:all": "npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently -n server,client -c blue,green \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "build": "npm run build --prefix client && npm run build --prefix server"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
