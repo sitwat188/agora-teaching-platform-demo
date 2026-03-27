@@ -23,7 +23,7 @@ export default function ChatSidebar(props: {
   const reactions = ["👍", "👏", "❤️", "😂", "🎉"];
 
   return (
-    <aside className="flex w-full flex-col border-l border-slate-700/80 bg-surface-800/90 md:w-80">
+    <aside className="flex h-full w-full flex-col border-l border-slate-700/80 bg-surface-800/90 md:w-80">
       <div className="border-b border-slate-700 px-3 py-2">
         <h2 className="text-sm font-semibold text-white">{modeLabel}</h2>
         <p className="text-[11px] text-slate-500">

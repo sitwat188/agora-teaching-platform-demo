@@ -2,15 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useAgoraRtc } from "../hooks/useAgoraRtc";
 import { fetchRtcToken, fetchRtmToken } from "../services/api";
-import { RtmChatService, type ChatMessage } from "../services/agora/rtmChat";
-import { getSocket } from "../services/socket";
+import { RtmChatService, type ChatMessage, type RtmSignalMessage } from "../services/agora/rtmChat";
 import { useSessionStore } from "../store/sessionStore";
 import { createAgoraUid } from "../utils/uid";
 import VideoStage, { type LayoutMode } from "../components/VideoStage";
 import ControlBar from "../components/ControlBar";
 import ChatSidebar from "../components/ChatSidebar";
 import DeviceModal from "../components/DeviceModal";
-import WhiteboardPanel from "../components/WhiteboardPanel";
+import WhiteboardPanel, { type Stroke } from "../components/WhiteboardPanel";
 
 type ClassroomParticipant = { uid: number; name: string; role: "teacher" | "student" };
 
@@ -41,17 +40,19 @@ export default function ClassroomPage() {
   const [deviceOpen, setDeviceOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [rtmReady, setRtmReady] = useState(false);
-  const [chatMode, setChatMode] = useState<"rtm" | "socket">("rtm");
   const [classroomState, setClassroomState] = useState<ClassroomStatePayload | null>(null);
   const [reactionToast, setReactionToast] = useState<string | null>(null);
   const [forceMute, setForceMute] = useState(false);
+  const [incomingStroke, setIncomingStroke] = useState<Stroke | null>(null);
+  const [clearVersion, setClearVersion] = useState(0);
+  const [rtmScreenShareUid, setRtmScreenShareUid] = useState<number | null>(null);
   const mainChannel = channelName || session.channelName || "demo-classroom";
 
   const rtmRef = useRef(new RtmChatService());
+  const attendanceRef = useRef<Set<number>>(new Set());
 
   const getToken = useCallback(
-    async (ch: string) => {
-      const uid = useSessionStore.getState().uid;
+    async (ch: string, uid: number) => {
       const r = await fetchRtcToken({
         channelName: ch,
         uid,
@@ -79,6 +80,151 @@ export default function ClassroomPage() {
   const leaveRef = useRef(agora.leave);
   leaveRef.current = agora.leave;
 
+  const handleSignal = useCallback(
+    (signal: RtmSignalMessage) => {
+      const p = signal.payload as Record<string, unknown> | undefined;
+      switch (signal.type) {
+        case "reaction":
+          setReactionToast(`${signal.fromName}: ${String(p?.emoji ?? "")}`);
+          setTimeout(() => setReactionToast(null), 2500);
+          break;
+        case "raise-hand":
+          setClassroomState((prev) => {
+            if (!prev) return prev;
+            if (prev.raisedHands.includes(signal.fromUid)) return prev;
+            return { ...prev, raisedHands: [...prev.raisedHands, signal.fromUid] };
+          });
+          break;
+        case "hand-response": {
+          const studentUid = Number(p?.studentUid);
+          const approved = Boolean(p?.approved);
+          setClassroomState((prev) =>
+            prev
+              ? { ...prev, raisedHands: prev.raisedHands.filter((u) => u !== studentUid) }
+              : prev
+          );
+          if (studentUid === session.uid) {
+            setChatMessages((prev) => [
+              ...prev,
+              {
+                id: `hand-${Date.now()}`,
+                from: "System",
+                fromUid: "0",
+                text: approved ? "Teacher approved your hand raise." : "Teacher dismissed your hand raise.",
+                ts: Date.now(),
+              },
+            ]);
+          }
+          break;
+        }
+        case "mute-all":
+          if (session.role === "student") setForceMute(true);
+          break;
+        case "remove-student": {
+          const targetUid = Number(p?.targetUid);
+          if (targetUid === session.uid) {
+            void leaveRef.current();
+            navigate("/", { replace: true });
+          }
+          break;
+        }
+        case "spotlight":
+          setClassroomState((prev) =>
+            prev ? { ...prev, spotlightUid: (p?.targetUid as number | null) ?? null } : prev
+          );
+          break;
+        case "recording:set":
+          setClassroomState((prev) =>
+            prev ? { ...prev, recording: Boolean(p?.active) } : prev
+          );
+          break;
+        case "breakout:create":
+          setClassroomState((prev) =>
+            prev ? { ...prev, breakoutRooms: (p?.rooms as { id: string; name: string }[]) ?? [] } : prev
+          );
+          break;
+        case "breakout:assign":
+          setClassroomState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  breakoutAssignments: {
+                    ...prev.breakoutAssignments,
+                    ...((p?.assignments as Record<string, string>) ?? {}),
+                  },
+                }
+              : prev
+          );
+          // If I'm assigned, surface it immediately.
+          if (session.role === "student") {
+            const assignedRoomId = (p?.assignments as Record<string, string> | undefined)?.[String(session.uid)];
+            if (assignedRoomId) {
+              setChatMessages((prev) => [
+                ...prev,
+                {
+                  id: `br-assign-${Date.now()}`,
+                  from: "System",
+                  fromUid: "0",
+                  text: `You were assigned to breakout room ${assignedRoomId}. Use the “Join breakout” button to enter.`,
+                  ts: Date.now(),
+                },
+              ]);
+            }
+          }
+          break;
+        case "poll:create":
+          setClassroomState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  polls: [
+                    ...prev.polls,
+                    {
+                      id: String(p?.id ?? `poll-${Date.now()}`),
+                      question: String(p?.question ?? ""),
+                      options: (p?.options as string[]) ?? [],
+                      votes: {},
+                    },
+                  ],
+                }
+              : prev
+          );
+          break;
+        case "poll:vote":
+          setClassroomState((prev) => {
+            if (!prev) return prev;
+            const pollId = String(p?.pollId ?? "");
+            const voterUid = String(p?.uid ?? "");
+            const optionIndex = Number(p?.optionIndex ?? -1);
+            return {
+              ...prev,
+              polls: prev.polls.map((pl) =>
+                pl.id === pollId ? { ...pl, votes: { ...pl.votes, [voterUid]: optionIndex } } : pl
+              ),
+            };
+          });
+          break;
+        case "whiteboard:stroke":
+          if (signal.fromUid !== session.uid) {
+            setIncomingStroke((p?.stroke as Stroke) ?? null);
+          }
+          break;
+        case "whiteboard:clear":
+          setClearVersion((v) => v + 1);
+          break;
+        case "screen-share:start": {
+          const uid = Number(p?.uid ?? signal.fromUid);
+          setRtmScreenShareUid(Number.isFinite(uid) ? uid : null);
+          break;
+        }
+        case "screen-share:stop":
+          setRtmScreenShareUid(null);
+          break;
+      }
+    },
+    [navigate, session.role, session.uid]
+  );
+
   useEffect(() => {
     if (channelName) setSession({ channelName });
   }, [channelName, setSession]);
@@ -97,9 +243,9 @@ export default function ClassroomPage() {
           channelName: mainChannel,
           displayName: session.name,
           onMessage: (m) => setChatMessages((prev) => [...prev, m]),
+          onSignal: handleSignal,
         });
         if (!cancelled) setRtmReady(true);
-        if (!cancelled) setChatMode("rtm");
       } catch (e) {
         setChatMessages((prev) => [
           ...prev,
@@ -112,7 +258,6 @@ export default function ClassroomPage() {
           },
         ]);
         setRtmReady(false);
-        setChatMode("socket");
       }
     })();
     return () => {
@@ -120,84 +265,39 @@ export default function ClassroomPage() {
       void rtmRef.current.disconnect();
       setRtmReady(false);
     };
-  }, [mainChannel, session.name, session.uid, setSession]);
+  }, [handleSignal, mainChannel, session.name, session.uid, setSession]);
 
   useEffect(() => {
-    const sock = getSocket();
-    sock.emit("classroom:join", {
-      channelName: mainChannel,
+    // Rebuild lightweight classroom state from RTC roster + RTM signals.
+    const others: ClassroomParticipant[] = agora.remoteUsers.map((u) => {
+      const uid = Number(u.uid);
+      return {
+        uid,
+        name: `User ${uid}`,
+        role: "student",
+      };
+    });
+    const self: ClassroomParticipant = {
       uid: session.uid,
       name: session.name,
       role: session.role,
-    });
-
-    const onState = (s: ClassroomStatePayload) => setClassroomState(s);
-    const onMuteAll = () => {
-      if (session.role === "student") setForceMute(true);
     };
-    const onKicked = () => {
-      void leaveRef.current();
-      navigate("/", { replace: true });
-    };
-    const onReaction = (p: { uid: number; emoji: string }) => {
-      setReactionToast(`${p.uid}: ${p.emoji}`);
-      setTimeout(() => setReactionToast(null), 2500);
-    };
-    const onSocketChat = (p: { id: string; uid: number; name: string; text: string; ts: number }) => {
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: `sock-${p.id}`,
-          from: p.name,
-          fromUid: String(p.uid),
-          text: p.text,
-          ts: p.ts,
-        },
-      ]);
-    };
-    const onPoll = (p: { id: string; question: string; options: string[] }) => {
-      setClassroomState((prev) =>
-        prev
-          ? {
-              ...prev,
-              polls: [
-                ...prev.polls,
-                { id: p.id, question: p.question, options: p.options, votes: {} },
-              ],
-            }
-          : prev
-      );
-    };
-    const onPollUpdate = (p: { pollId: string; votes: Record<number, number> }) => {
-      setClassroomState((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          polls: prev.polls.map((pl) =>
-            pl.id === p.pollId ? { ...pl, votes: p.votes as Record<string, number> } : pl
-          ),
-        };
-      });
-    };
-    sock.on("classroom:state", onState);
-    sock.on("classroom:mute-all-students", onMuteAll);
-    sock.on("classroom:kicked", onKicked);
-    sock.on("classroom:reaction", onReaction);
-    sock.on("classroom:chat", onSocketChat);
-    sock.on("poll:created", onPoll);
-    sock.on("poll:update", onPollUpdate);
-
-    return () => {
-      sock.emit("classroom:leave", { channelName: mainChannel, uid: session.uid });
-      sock.off("classroom:state", onState);
-      sock.off("classroom:mute-all-students", onMuteAll);
-      sock.off("classroom:kicked", onKicked);
-      sock.off("classroom:reaction", onReaction);
-      sock.off("poll:created", onPoll);
-      sock.off("poll:update", onPollUpdate);
-      sock.off("classroom:chat", onSocketChat);
-    };
-  }, [mainChannel, navigate, session.name, session.role, session.uid]);
+    const participants = [self, ...others].filter(
+      (p, i, arr) => arr.findIndex((x) => x.uid === p.uid) === i
+    );
+    for (const p of participants) attendanceRef.current.add(p.uid);
+    setClassroomState((prev) => ({
+      channelName: mainChannel,
+      participants,
+      raisedHands: prev?.raisedHands ?? [],
+      recording: prev?.recording ?? false,
+      spotlightUid: prev?.spotlightUid ?? null,
+      breakoutRooms: prev?.breakoutRooms ?? [],
+      breakoutAssignments: prev?.breakoutAssignments ?? {},
+      polls: prev?.polls ?? [],
+      attendanceCount: attendanceRef.current.size,
+    }));
+  }, [agora.remoteUsers, mainChannel, session.name, session.role, session.uid]);
 
   const joinRef = useRef(agora.join);
   joinRef.current = agora.join;
@@ -221,36 +321,74 @@ export default function ClassroomPage() {
 
   const sendChat = useCallback(
     async (text: string) => {
-      if (chatMode === "rtm") {
-        if (!rtmReady) return;
-        await rtmRef.current.send(session.name, text);
-        return;
-      }
-      getSocket().emit("classroom:chat", {
-        channelName: mainChannel,
-        uid: session.uid,
-        name: session.name,
-        text,
-      });
+      if (!rtmReady) return;
+      await rtmRef.current.send(session.name, text);
     },
-    [chatMode, mainChannel, rtmReady, session.name, session.uid]
+    [rtmReady, session.name]
   );
 
   const sendReaction = useCallback(
     (emoji: string) => {
-      getSocket().emit("classroom:reaction", {
-        channelName: mainChannel,
-        uid: session.uid,
-        emoji,
-      });
+      void rtmRef.current.sendSignal(session.name, "reaction", { emoji });
     },
-    [mainChannel, session.uid]
+    [session.name]
   );
 
-  const sock = useMemo(() => getSocket(), []);
+  const breakoutCreate = useCallback(
+    (rooms: { id: string; name: string }[]) => {
+      // Optimistic local update (RTM may not echo to sender).
+      setClassroomState((prev) => (prev ? { ...prev, breakoutRooms: rooms } : prev));
+      void rtmRef.current.sendSignal(session.name, "breakout:create", { rooms });
+    },
+    [session.name]
+  );
+
+  const breakoutAssign = useCallback(
+    (assignments: Record<number, string>) => {
+      // Optimistic local update.
+      setClassroomState((prev) =>
+        prev
+          ? {
+              ...prev,
+              breakoutAssignments: {
+                ...prev.breakoutAssignments,
+                ...(assignments as unknown as Record<string, string>),
+              },
+            }
+          : prev
+      );
+      void rtmRef.current.sendSignal(session.name, "breakout:assign", { assignments });
+    },
+    [session.name]
+  );
+
+  const effectiveScreenShareUid =
+    agora.screenSharing ? session.uid : (agora.screenShareUid ?? rtmScreenShareUid);
+  const screenMode = effectiveScreenShareUid != null || agora.screenSharing;
+  const [chatOpen, setChatOpen] = useState(true);
+  // Auto-collapse chat on receiver during screen share to maximize stage width.
+  useEffect(() => {
+    if (screenMode && !agora.screenSharing) setChatOpen(false);
+    if (!screenMode) setChatOpen(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screenMode]);
+
+  // Broadcast screen-share state over RTM so receivers don't rely on track heuristics.
+  useEffect(() => {
+    if (!rtmReady) return;
+    if (agora.screenSharing) {
+      void rtmRef.current.sendSignal(session.name, "screen-share:start", { uid: session.uid });
+    } else {
+      void rtmRef.current.sendSignal(session.name, "screen-share:stop", { uid: session.uid });
+    }
+  }, [agora.screenSharing, rtmReady, session.name, session.uid]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-surface-900 md:flex-row">
+    <div
+      className={`flex h-full min-h-0 flex-col bg-surface-900 ${
+        screenMode ? "md:flex-col" : "md:flex-row"
+      }`}
+    >
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex flex-wrap items-center gap-3 border-b border-slate-700/80 bg-surface-800/90 px-4 py-3">
           <div>
@@ -260,12 +398,19 @@ export default function ClassroomPage() {
               ↓{agora.networkQ.downlink}
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => setChatOpen((v) => !v)}
+            className="ml-auto rounded-full bg-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-600"
+          >
+            {chatOpen ? "Hide chat" : "Show chat"}
+          </button>
           {classroomState?.recording && (
             <span className="rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white">
               REC (mock)
             </span>
           )}
-          {agora.screenShareUid != null && (
+          {screenMode && (
             <span className="rounded-full bg-emerald-800 px-2 py-1 text-xs text-emerald-100">
               Screen share active
             </span>
@@ -281,8 +426,16 @@ export default function ClassroomPage() {
         </header>
 
         <div className="min-h-0 flex-1 overflow-auto p-3">
-          <div className="mx-auto flex h-full max-w-6xl flex-col gap-3">
-            <div className="min-h-[40vh] flex-1 rounded-xl border border-slate-700/60 bg-black/30 p-2">
+          <div
+            className={`mx-auto flex h-full flex-col gap-3 ${
+              screenMode ? "max-w-none" : "max-w-6xl"
+            }`}
+          >
+            <div
+              className={`flex-1 rounded-xl border border-slate-700/60 bg-black/30 p-2 ${
+                screenMode ? "min-h-[78vh]" : "min-h-[40vh]"
+              }`}
+            >
               <VideoStage
                 selfUid={session.uid}
                 selfName={session.name}
@@ -290,10 +443,10 @@ export default function ClassroomPage() {
                 localScreen={agora.localScreen}
                 camOff={agora.camOff}
                 remoteUsers={agora.remoteUsers}
-                layout={agora.screenShareUid != null ? "screen" : layout}
+                layout={effectiveScreenShareUid != null ? "screen" : layout}
                 spotlightUid={classroomState?.spotlightUid ?? null}
                 activeSpeakerUid={agora.activeSpeakerUid}
-                screenShareUid={agora.screenShareUid}
+                screenShareUid={effectiveScreenShareUid}
                 teacherUid={teacherUid}
               />
             </div>
@@ -303,53 +456,27 @@ export default function ClassroomPage() {
                 channelName={mainChannel}
                 uid={session.uid}
                 classroomState={classroomState}
-                onMuteAll={() =>
-                  getSocket().emit("classroom:mute-all", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                  })
-                }
-                onRecording={(active) =>
-                  getSocket().emit("recording:set", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                    active,
-                  })
-                }
+                onMuteAll={() => void rtmRef.current.sendSignal(session.name, "mute-all")}
+                onRecording={(active) => void rtmRef.current.sendSignal(session.name, "recording:set", { active })}
                 onSpotlight={(targetUid: number | null) =>
-                  getSocket().emit("classroom:spotlight", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                    targetUid,
-                  })
+                  void rtmRef.current.sendSignal(session.name, "spotlight", { targetUid })
                 }
                 onRemove={(targetUid: number) =>
-                  getSocket().emit("classroom:remove-student", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                    targetUid,
-                  })
+                  void rtmRef.current.sendSignal(session.name, "remove-student", { targetUid })
                 }
-                onBreakoutCreate={(rooms) =>
-                  getSocket().emit("breakout:create", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                    rooms,
-                  })
-                }
-                onBreakoutAssign={(assignments: Record<number, string>) =>
-                  getSocket().emit("breakout:assign", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
-                    assignments,
-                  })
-                }
+                onBreakoutCreate={breakoutCreate}
+                onBreakoutAssign={breakoutAssign}
                 onPoll={(question, options) =>
-                  getSocket().emit("poll:create", {
-                    channelName: mainChannel,
-                    teacherUid: session.uid,
+                  void rtmRef.current.sendSignal(session.name, "poll:create", {
+                    id: `poll-${Date.now()}`,
                     question,
                     options,
+                  })
+                }
+                onHandResponse={(studentUid, approved) =>
+                  void rtmRef.current.sendSignal(session.name, "hand-response", {
+                    studentUid,
+                    approved,
                   })
                 }
                 agora={agora}
@@ -362,14 +489,23 @@ export default function ClassroomPage() {
                 uid={session.uid}
                 classroomState={classroomState}
                 agora={agora}
+                onRaiseHand={() => void rtmRef.current.sendSignal(session.name, "raise-hand")}
+                onVote={(pollId, optionIndex) =>
+                  void rtmRef.current.sendSignal(session.name, "poll:vote", {
+                    pollId,
+                    uid: session.uid,
+                    optionIndex,
+                  })
+                }
               />
             )}
 
             <WhiteboardPanel
-              socket={sock}
-              channelName={mainChannel}
-              selfUid={session.uid}
               isTeacher={session.role === "teacher"}
+              incomingStroke={incomingStroke}
+              clearVersion={clearVersion}
+              onStroke={(stroke) => void rtmRef.current.sendSignal(session.name, "whiteboard:stroke", { stroke })}
+              onClear={() => void rtmRef.current.sendSignal(session.name, "whiteboard:clear")}
             />
           </div>
         </div>
@@ -378,6 +514,8 @@ export default function ClassroomPage() {
           micMuted={agora.micMuted}
           camOff={agora.camOff}
           screenSharing={agora.screenSharing}
+          screenShareUid={effectiveScreenShareUid}
+          selfUid={session.uid}
           layout={layout}
           onToggleMic={() => void agora.toggleMic()}
           onToggleCam={() => void agora.toggleCam()}
@@ -395,13 +533,17 @@ export default function ClassroomPage() {
         />
       </div>
 
-      <ChatSidebar
-        messages={chatMessages}
-        onSend={(t) => void sendChat(t)}
-        rtmReady={chatMode === "rtm" ? rtmReady : true}
-        modeLabel={chatMode === "rtm" ? "Chat (Agora RTM)" : "Chat (Socket.IO fallback)"}
-        onReaction={sendReaction}
-      />
+      {chatOpen && (
+        <div className={screenMode ? "h-80 w-full border-t border-slate-700/80" : ""}>
+          <ChatSidebar
+            messages={chatMessages}
+            onSend={(t) => void sendChat(t)}
+            rtmReady={rtmReady}
+            modeLabel="Chat (Agora RTM)"
+            onReaction={sendReaction}
+          />
+        </div>
+      )}
 
       <DeviceModal
         open={deviceOpen}
@@ -430,6 +572,7 @@ function TeacherExtras(props: {
   onBreakoutCreate: (rooms: { id: string; name: string }[]) => void;
   onBreakoutAssign: (assignments: Record<number, string>) => void;
   onPoll: (q: string, options: string[]) => void;
+  onHandResponse: (studentUid: number, approved: boolean) => void;
   agora: ReturnType<typeof useAgoraRtc>;
 }) {
   const {
@@ -492,28 +635,14 @@ function TeacherExtras(props: {
                 <button
                   type="button"
                   className="text-xs text-emerald-400"
-                  onClick={() =>
-                    getSocket().emit("classroom:hand-response", {
-                      channelName: props.channelName,
-                      teacherUid: props.uid,
-                      studentUid: hid,
-                      approved: true,
-                    })
-                  }
+                  onClick={() => props.onHandResponse(hid, true)}
                 >
                   Approve
                 </button>
                 <button
                   type="button"
                   className="text-xs text-slate-400"
-                  onClick={() =>
-                    getSocket().emit("classroom:hand-response", {
-                      channelName: props.channelName,
-                      teacherUid: props.uid,
-                      studentUid: hid,
-                      approved: false,
-                    })
-                  }
+                  onClick={() => props.onHandResponse(hid, false)}
                 >
                   Dismiss
                 </button>
@@ -601,7 +730,7 @@ function TeacherExtras(props: {
           />
           <input
             className="w-40 rounded border border-slate-600 bg-surface-900 px-2 py-1 text-xs"
-            placeholder="Room id"
+            placeholder="Room id (recommended)"
             value={assignRoom}
             onChange={(e) => setAssignRoom(e.target.value)}
           />
@@ -622,7 +751,9 @@ function TeacherExtras(props: {
           className="mt-2 rounded bg-accent/20 px-3 py-1.5 text-xs font-medium text-accent"
           onClick={() => {
             const u = Number(assignUid);
-            const room = classroomState?.breakoutRooms.find((r) => r.id === assignRoom);
+            const room =
+              classroomState?.breakoutRooms.find((r) => r.id === assignRoom) ??
+              classroomState?.breakoutRooms.find((r) => r.name === assignRoom);
             if (!u || !room) return;
             const rtcChannel = `${props.channelName}-breakout-${room.id}`;
             void agora.switchChannel(rtcChannel);
@@ -662,10 +793,15 @@ function StudentExtras(props: {
   uid: number;
   classroomState: ClassroomStatePayload | null;
   agora: ReturnType<typeof useAgoraRtc>;
+  onRaiseHand: () => void;
+  onVote: (pollId: string, optionIndex: number) => void;
 }) {
-  const { channelName, uid, classroomState, agora } = props;
+  const { channelName, uid, classroomState, agora, onRaiseHand, onVote } = props;
   const assignment = classroomState?.breakoutAssignments[String(uid)];
-  const room = classroomState?.breakoutRooms.find((r) => r.id === assignment);
+  const room = classroomState?.breakoutRooms.find((r) => r.id === assignment) ??
+    classroomState?.breakoutRooms.find((r) => r.name === assignment);
+
+  // Manual join only: student enters breakout when clicking the button.
 
   return (
     <div className="rounded-xl border border-slate-700 bg-surface-800/80 p-4">
@@ -673,9 +809,7 @@ function StudentExtras(props: {
         <button
           type="button"
           className="rounded-lg bg-slate-700 px-3 py-2 text-sm"
-          onClick={() =>
-            getSocket().emit("classroom:raise-hand", { channelName, uid })
-          }
+          onClick={onRaiseHand}
         >
           Raise hand
         </button>
@@ -690,6 +824,11 @@ function StudentExtras(props: {
           >
             Join breakout: {room.name}
           </button>
+        )}
+        {assignment && !room && (
+          <span className="rounded-lg bg-amber-900/40 px-3 py-2 text-xs text-amber-200">
+            Breakout assigned but room not found (assigned: {assignment}). Ask teacher to assign the room **id** from the list.
+          </span>
         )}
         {agora.activeChannel?.includes("-breakout-") && (
           <button
@@ -712,14 +851,7 @@ function StudentExtras(props: {
                     key={o}
                     type="button"
                     className="rounded bg-slate-700 px-2 py-1 text-xs"
-                    onClick={() =>
-                      getSocket().emit("poll:vote", {
-                        channelName,
-                        uid,
-                        pollId: p.id,
-                        optionIndex: i,
-                      })
-                    }
+                    onClick={() => onVote(p.id, i)}
                   >
                     {o}
                   </button>

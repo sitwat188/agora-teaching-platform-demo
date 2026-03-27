@@ -4,6 +4,8 @@ export default function ControlBar(props: {
   micMuted: boolean;
   camOff: boolean;
   screenSharing: boolean;
+  screenShareUid?: number | null;
+  selfUid?: number;
   layout: LayoutMode;
   onToggleMic: () => void;
   onToggleCam: () => void;
@@ -20,6 +22,8 @@ export default function ControlBar(props: {
     micMuted,
     camOff,
     screenSharing,
+    screenShareUid,
+    selfUid,
     layout,
     onToggleMic,
     onToggleCam,
@@ -32,6 +36,9 @@ export default function ControlBar(props: {
     onToggleQuality,
     role,
   } = props;
+
+  const someoneElseSharing =
+    screenShareUid != null && selfUid != null && screenShareUid !== selfUid && !screenSharing;
 
   return (
     <div className="flex flex-wrap items-center justify-center gap-2 border-t border-slate-700/80 bg-surface-800/95 px-4 py-3">
@@ -57,20 +64,30 @@ export default function ControlBar(props: {
         <button
           type="button"
           onClick={screenSharing ? onStopScreen : onScreenShare}
+          disabled={someoneElseSharing}
           className={`rounded-full px-4 py-2 text-sm font-medium ${
-            screenSharing ? "bg-emerald-700 text-white" : "bg-slate-700 text-white hover:bg-slate-600"
+            someoneElseSharing
+              ? "cursor-not-allowed bg-slate-700/60 text-slate-300"
+              : screenSharing
+                ? "bg-emerald-700 text-white"
+                : "bg-slate-700 text-white hover:bg-slate-600"
           }`}
         >
-          {screenSharing ? "Stop share" : "Share screen"}
+          {screenSharing ? "Stop share" : someoneElseSharing ? "Screen is being shared" : "Share screen"}
         </button>
       )}
       {role === "student" && (
         <button
           type="button"
           onClick={screenSharing ? onStopScreen : onScreenShare}
-          className="rounded-full bg-slate-700 px-4 py-2 text-sm font-medium text-white hover:bg-slate-600"
+          disabled={someoneElseSharing}
+          className={`rounded-full px-4 py-2 text-sm font-medium ${
+            someoneElseSharing
+              ? "cursor-not-allowed bg-slate-700/60 text-slate-300"
+              : "bg-slate-700 text-white hover:bg-slate-600"
+          }`}
         >
-          {screenSharing ? "Stop share" : "Share screen"}
+          {screenSharing ? "Stop share" : someoneElseSharing ? "Screen is being shared" : "Share screen"}
         </button>
       )}
       <div className="mx-2 hidden h-8 w-px bg-slate-600 sm:block" />

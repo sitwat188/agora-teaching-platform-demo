@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { Socket } from "socket.io-client";
 
-type Stroke = { points: [number, number][]; color: string; width: number };
+export type Stroke = { points: [number, number][]; color: string; width: number };
 
 function drawStrokeOnCtx(ctx: CanvasRenderingContext2D, stroke: Stroke) {
   if (stroke.points.length === 0) return;
@@ -18,12 +17,13 @@ function drawStrokeOnCtx(ctx: CanvasRenderingContext2D, stroke: Stroke) {
 }
 
 export default function WhiteboardPanel(props: {
-  socket: Socket | null;
-  channelName: string;
-  selfUid: number;
   isTeacher: boolean;
+  incomingStroke: Stroke | null;
+  clearVersion: number;
+  onStroke: (stroke: Stroke) => void;
+  onClear: () => void;
 }) {
-  const { socket, channelName, selfUid, isTeacher } = props;
+  const { isTeacher, incomingStroke, clearVersion, onStroke, onClear } = props;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
   const points = useRef<[number, number][]>([]);
@@ -32,29 +32,22 @@ export default function WhiteboardPanel(props: {
   const [width, setWidth] = useState(3);
 
   useEffect(() => {
-    if (!socket) return;
-    const onStroke = (payload: { stroke: Stroke }) => {
-      const c = canvasRef.current;
-      if (!c) return;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      drawStrokeOnCtx(ctx, payload.stroke);
-    };
-    const onClear = () => {
-      const c = canvasRef.current;
-      if (!c) return;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      ctx.fillStyle = "#0f172a";
-      ctx.fillRect(0, 0, c.width, c.height);
-    };
-    socket.on("whiteboard:stroke", onStroke);
-    socket.on("whiteboard:clear", onClear);
-    return () => {
-      socket.off("whiteboard:stroke", onStroke);
-      socket.off("whiteboard:clear", onClear);
-    };
-  }, [socket]);
+    if (!incomingStroke) return;
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    drawStrokeOnCtx(ctx, incomingStroke);
+  }, [incomingStroke]);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, c.width, c.height);
+  }, [clearVersion]);
 
   function resizeKeepDraw() {
     const c = canvasRef.current;
@@ -79,7 +72,7 @@ export default function WhiteboardPanel(props: {
   return (
     <div className="rounded-xl border border-slate-700 bg-surface-900/50 p-2">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <span className="text-xs font-medium text-slate-400">Canvas (Socket.IO)</span>
+        <span className="text-xs font-medium text-slate-400">Canvas </span>
         <input
           type="color"
           value={color}
@@ -105,7 +98,7 @@ export default function WhiteboardPanel(props: {
                 ctx.fillStyle = "#0f172a";
                 ctx.fillRect(0, 0, c.width, c.height);
               }
-              socket?.emit("whiteboard:clear", { channelName, teacherUid: selfUid });
+              onClear();
             }}
           >
             Clear all
@@ -153,8 +146,8 @@ export default function WhiteboardPanel(props: {
               width,
             };
             points.current = [];
-            if (stroke.points.length > 1 && socket) {
-              socket.emit("whiteboard:stroke", { channelName, uid: selfUid, stroke });
+            if (stroke.points.length > 1) {
+              onStroke(stroke);
             }
           }}
         />

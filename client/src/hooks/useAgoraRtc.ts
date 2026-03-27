@@ -14,7 +14,7 @@ export interface UseAgoraRtcOptions {
   uid: number;
   channelName: string;
   role: "teacher" | "student";
-  getToken: (channel: string) => Promise<{ token: string | null; appId: string }>;
+  getToken: (channel: string, uid: number) => Promise<{ token: string | null; appId: string }>;
   /** If provided, the hook will call this and retry once when Agora returns UID_CONFLICT. */
   resolveUidConflict?: () => Promise<void> | void;
   micDeviceId?: string;
@@ -36,9 +36,8 @@ function isLikelyScreenTrack(track: { getMediaStreamTrack?: () => MediaStreamTra
     if (settings && "displaySurface" in settings && (settings as MediaTrackSettings).displaySurface) {
       return true;
     }
-    const label = m?.label?.toLowerCase() ?? "";
-    // Avoid generic "display" matching camera names; only accept explicit keywords.
-    return label.includes("screen") || label.includes("window");
+    // Avoid label-based heuristics (virtual cameras/devices can include misleading words).
+    return false;
   } catch {
     return false;
   }
@@ -46,7 +45,8 @@ function isLikelyScreenTrack(track: { getMediaStreamTrack?: () => MediaStreamTra
 
 function attachListeners(
   client: IAgoraRTCClient,
-  getToken: (ch: string) => Promise<{ token: string | null; appId: string }>,
+  getToken: (ch: string, uid: number) => Promise<{ token: string | null; appId: string }>,
+  getActiveUid: () => number,
   getActiveChannel: () => string,
   refreshRemotes: () => void,
   setNetworkQ: (q: NetworkQ) => void,
@@ -89,7 +89,7 @@ function attachListeners(
 
   client.on("token-privilege-will-expire", async () => {
     try {
-      const t = await getToken(getActiveChannel());
+      const t = await getToken(getActiveChannel(), getActiveUid());
       const tok = normalizeRtcToken(t.token);
       if (tok) await client.renewToken(tok);
     } catch (e) {
@@ -99,7 +99,7 @@ function attachListeners(
 
   client.on("token-privilege-did-expire", async () => {
     try {
-      const t = await getToken(getActiveChannel());
+      const t = await getToken(getActiveChannel(), getActiveUid());
       const tok = normalizeRtcToken(t.token);
       if (tok) await client.renewToken(tok);
     } catch (e) {
@@ -112,6 +112,8 @@ export function useAgoraRtc(opts: UseAgoraRtcOptions) {
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const joinInFlightRef = useRef(false);
+  const switchInFlightRef = useRef(false);
+  const switchTargetRef = useRef<string | null>(null);
 
   const rtcChannelRef = useRef(opts.channelName);
   const clientRef = useRef<IAgoraRTCClient | null>(null);
@@ -140,8 +142,19 @@ export function useAgoraRtc(opts: UseAgoraRtcOptions) {
     const c = clientRef.current;
     if (!c) return;
     setRemoteUsers([...c.remoteUsers]);
+    // Determine "active screen share owner" for layout purposes:
+    // - Prefer local screen share (if we are sharing).
+    // - Otherwise detect a remote screen-capture track.
+    if (screenTrackRef.current) {
+      setScreenShareUid(optsRef.current.uid);
+      return;
+    }
     const screenUid =
       c.remoteUsers.find((u) => u.videoTrack && isLikelyScreenTrack(u.videoTrack))?.uid ?? null;
+    if (screenUid == null) {
+      setScreenShareUid(null);
+      return;
+    }
     const n = typeof screenUid === "number" ? screenUid : Number(screenUid);
     setScreenShareUid(Number.isFinite(n) ? n : null);
   }, []);
@@ -179,14 +192,15 @@ export function useAgoraRtc(opts: UseAgoraRtcOptions) {
         try {
           await leave();
           rtcChannelRef.current = o.channelName;
-          const { token, appId } = await o.getToken(o.channelName);
+          const { token, appId } = await o.getToken(o.channelName, o.uid);
           const rtcTok = normalizeRtcToken(token);
           const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
           clientRef.current = client;
 
           attachListeners(
             client,
-            (ch) => optsRef.current.getToken(ch),
+            (ch, uid) => optsRef.current.getToken(ch, uid),
+            () => optsRef.current.uid,
             () => rtcChannelRef.current,
             refreshRemotes,
             setNetworkQ,
@@ -342,26 +356,46 @@ export function useAgoraRtc(opts: UseAgoraRtcOptions) {
 
   const switchChannel = useCallback(
     async (newChannel: string) => {
+      if (!newChannel) return;
+      if (switchInFlightRef.current && switchTargetRef.current === newChannel) return;
+      if (activeChannel === newChannel) return;
+      switchInFlightRef.current = true;
+      switchTargetRef.current = newChannel;
       setLastError(null);
       const o = optsRef.current;
-      await leave();
       try {
-        rtcChannelRef.current = newChannel;
-        const { token, appId } = await o.getToken(newChannel);
-        const rtcTok = normalizeRtcToken(token);
-        const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
-        clientRef.current = client;
-        attachListeners(
-          client,
-          (ch) => optsRef.current.getToken(ch),
-          () => rtcChannelRef.current,
-          refreshRemotes,
-          setNetworkQ,
-          setActiveSpeakerUid,
-          setConnectionState,
-          setLastError
-        );
-        await client.join(appId, newChannel, rtcTok, o.uid);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await leave();
+            rtcChannelRef.current = newChannel;
+            const { token, appId } = await o.getToken(newChannel, o.uid);
+            const rtcTok = normalizeRtcToken(token);
+            const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+            clientRef.current = client;
+            attachListeners(
+              client,
+              (ch, uid) => optsRef.current.getToken(ch, uid),
+              () => optsRef.current.uid,
+              () => rtcChannelRef.current,
+              refreshRemotes,
+              setNetworkQ,
+              setActiveSpeakerUid,
+              setConnectionState,
+              setLastError
+            );
+            await client.join(appId, newChannel, rtcTok, o.uid);
+            break;
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            // Sometimes the previous leave hasn't propagated yet. Retry once after a short delay.
+            if (msg.includes("UID_CONFLICT") && attempt === 0) {
+              await leave();
+              await new Promise((r) => setTimeout(r, 800));
+              continue;
+            }
+            throw e;
+          }
+        }
         const audio = await AgoraRTC.createMicrophoneAudioTrack(
           o.micDeviceId ? { microphoneId: o.micDeviceId } : {}
         );
@@ -372,15 +406,19 @@ export function useAgoraRtc(opts: UseAgoraRtcOptions) {
         videoTrackRef.current = video;
         setLocalVideo(video);
         setLocalScreen(null);
-        await client.publish([audio, video]);
+        await clientRef.current?.publish([audio, video]);
         setJoined(true);
         setActiveChannel(newChannel);
         refreshRemotes();
       } catch (e) {
         setLastError(e instanceof Error ? e.message : String(e));
+        await leave();
+      } finally {
+        switchInFlightRef.current = false;
+        switchTargetRef.current = null;
       }
     },
-    [leave, refreshRemotes]
+    [activeChannel, leave, refreshRemotes]
   );
 
   return {

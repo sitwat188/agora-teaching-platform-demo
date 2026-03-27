@@ -11,11 +11,9 @@
   "dependencies": {
     "agora-rtc-sdk-ng": "^4.23.0",
     "agora-rtm-sdk": "^1.5.1",
-    "agora-teaching-platform-demo": "file:..",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.28.0",
-    "socket.io-client": "^4.8.1",
     "zustand": "^5.0.3"
   },
   "devDependencies": {

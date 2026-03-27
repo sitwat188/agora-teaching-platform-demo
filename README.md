@@ -1,16 +1,16 @@
 # Agora Teaching Platform Demo
 
-Production-style sample that shows how to wire **Agora Web RTC** (video, screen share, device switching, network quality, active speaker), **Agora RTM** (class chat), and **Socket.IO** (raise hand, reactions, breakout coordination, polls, whiteboard strokes, mock recording) into an online teaching UI.
+Production-style sample that shows how to wire **Agora Web RTC** (video, screen share, device switching, network quality, active speaker) and **Agora RTM** (class chat + classroom signaling) into an online teaching UI.
 
 ## Tech stack
 
 | Area | Choice |
 |------|--------|
 | Frontend | React 18, TypeScript, Vite 5, Tailwind CSS, Zustand |
-| Backend | Node.js, Express, Socket.IO |
+| Backend | Node.js, Express |
 | Realtime AV | `agora-rtc-sdk-ng` (mode `rtc`, codec `vp8`) |
 | Chat | `agora-rtm-sdk` (channel messages) |
-| Signaling / extras | Socket.IO (optional non-Agora signaling) |
+| Signaling / extras | Agora RTM typed channel messages |
 
 ## Prerequisites
 
@@ -63,7 +63,7 @@ cd client
 cp .env.example .env
 ```
 
-For local development, leave `VITE_API_BASE` and `VITE_SOCKET_URL` empty so the Vite dev server proxies API and Socket.IO to port `3001` (see `client/vite.config.ts`).
+For local development, leave `VITE_API_BASE` empty so the Vite dev server proxies API calls to port `3001` (see `client/vite.config.ts`).
 
 ### 3. Install dependencies
 
@@ -86,7 +86,7 @@ npm run dev
 
 This starts:
 
-- **API + Socket.IO**: `http://localhost:3001`
+- **API**: `http://localhost:3001`
 - **Vite dev server**: `http://localhost:5173`
 
 Open the app, enter your name, pick **Teacher** or **Student**, set a classroom name, and join. Use two browsers (or incognito) with different names to test host + audience.
@@ -114,21 +114,30 @@ Without a certificate (testing only), some Agora projects allow joining with app
 
 | Feature | Implementation notes |
 |---------|------------------------|
-| Login + role | Name + teacher/student; uid derived deterministically from name + role |
+| Login + role | Name + teacher/student; uid generated randomly to avoid channel UID conflicts |
 | RTC join/leave | `AgoraRTC.createClient({ mode: "rtc", codec: "vp8" })`, tracks via `createMicrophoneAudioTrack` / `createCameraVideoTrack` / `createScreenVideoTrack` |
 | Mute / camera / screen share | Publish/unpublish and track `setEnabled` |
 | Device pickers | `AgoraRTC.getMicrophones()` / `getCameras()` + `setDevice` on tracks |
 | Active speaker | `enableAudioVolumeIndicator` + `volume-indicator` |
 | Network quality | `network-quality` event |
 | Chat | Agora RTM channel messages (`RtmChatService`) |
-| Raise hand / approve | Socket.IO |
-| Reactions | Socket.IO broadcast |
-| Breakout rooms | Separate RTC channel names: `{main}-breakout-{roomId}`; Socket.IO for assignments |
-| Recording | Mock flag synced over Socket.IO (wire Cloud Recording in production) |
-| Whiteboard | HTML5 canvas + Socket.IO (swap for [Agora Interactive Whiteboard](https://docs.agora.io/en/interactive-whiteboard/overview) if needed) |
+| Raise hand / approve | Agora RTM signal messages |
+| Reactions | Agora RTM signal messages |
+| Breakout rooms | Separate RTC channel names: `{main}-breakout-{roomId}`; assignments via RTM signals |
+| Recording | Mock flag synced over RTM signals (wire Cloud Recording in production) |
+| Whiteboard | HTML5 canvas + RTM signal messages (swap for [Agora Interactive Whiteboard](https://docs.agora.io/en/interactive-whiteboard/overview) if needed) |
 | Class controls | Mute all, remove student, spotlight (pin), polling |
 | Layouts | Grid / speaker / screen-focused |
 | Bandwidth | `setEncoderConfiguration` high (`1080p_1`) vs low (`480p_1`) |
+
+### RTM requirement
+
+Interactive classroom controls now rely on RTM signaling. If RTM/Signaling is not enabled for your App ID, you can see errors such as:
+
+- `Error Code 2 - Login is rejected by the server`
+- response code `2010026`
+
+Enable Signaling/RTM in Agora Console for your project to use chat and control signaling.
 
 ### Bonus / extension ideas
 
@@ -145,13 +154,12 @@ agora-teaching-platform-demo/
 │   │   ├── components/     # UI: video, chat, controls, whiteboard, devices
 │   │   ├── hooks/          # useAgoraRtc
 │   │   ├── pages/          # Login, Classroom
-│   │   ├── services/       # api, socket, agora/rtmChat
+│   │   ├── services/       # api, agora/rtmChat
 │   │   └── store/          # Zustand session
 │   └── vite.config.ts      # dev proxy to server
 ├── server/
 │   ├── controllers/        # Token HTTP handlers
 │   ├── routes/
-│   ├── socket/             # Classroom Socket.IO
 │   ├── utils/tokenGenerator.ts
 │   └── index.ts
 └── README.md

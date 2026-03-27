@@ -139,21 +139,21 @@ export default function VideoStage(props: {
       tiles.find((t) => t.uid === screenShareUid);
     const rest = tiles.filter((t) => t !== screenTile);
     return (
-      <div className="flex h-full flex-col gap-3 md:flex-row">
+      <div className="flex h-full flex-col gap-2">
         {screenTile?.video && (
-          <div className="min-h-[65vh] flex-1 md:min-h-0 md:flex-[3]">
+          <div className="min-h-[78vh] flex-1 md:min-h-[72vh]">
             <VideoSurface
               track={screenTile.video}
-              className="h-full min-h-[520px]"
+              className="h-full min-h-[680px]"
               objectFit="contain"
             />
             <p className="mt-1 truncate text-center text-xs text-slate-400">{screenTile.label}</p>
           </div>
         )}
-        <div className="grid max-h-[30vh] grid-cols-3 gap-2 overflow-auto md:max-h-none md:w-64 md:grid-cols-1">
+        <div className="grid max-h-[16vh] grid-cols-3 gap-2 overflow-auto md:grid-cols-5">
           {rest.map((t) =>
             t.video ? (
-              <div key={t.uid} className="h-24 md:h-28">
+              <div key={t.uid} className="h-20 md:h-24">
                 <VideoSurface track={t.video} className="h-full" />
                 <p className="truncate text-center text-[10px] text-slate-500">{t.label}</p>
               </div>

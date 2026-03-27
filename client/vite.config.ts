@@ -9,7 +9,6 @@ export default defineConfig({
       "/generate-token": { target: "http://localhost:3001", changeOrigin: true },
       "/generate-rtm-token": { target: "http://localhost:3001", changeOrigin: true },
       "/health": { target: "http://localhost:3001", changeOrigin: true },
-      "/socket.io": { target: "http://localhost:3001", ws: true },
     },
   },
 });

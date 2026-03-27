@@ -24,18 +24,11 @@ function loadEnvFromServerDir(): void {
 
 loadEnvFromServerDir();
 import cors from "cors";
-import { createServer } from "http";
-import { Server } from "socket.io";
 import tokenRoutes from "./routes/tokenRoutes";
-import { registerClassroomSocket } from "./socket/classroomSocket";
 
 const app = express();
-const httpServer = createServer(app);
 
 const clientOrigin = process.env.CLIENT_ORIGIN || "http://localhost:5173";
-const io = new Server(httpServer, {
-  cors: { origin: clientOrigin, methods: ["GET", "POST"] },
-});
 
 app.use(
   cors({
@@ -51,10 +44,8 @@ app.get("/health", (_req, res) => {
 
 app.use("/", tokenRoutes);
 
-registerClassroomSocket(io);
-
 const PORT = Number(process.env.PORT) || 3001;
-httpServer.listen(PORT, () => {
-  console.log(`API + Socket.IO listening on http://localhost:${PORT}`);
+app.listen(PORT, () => {
+  console.log(`API listening on http://localhost:${PORT}`);
   console.log(`CORS origin: ${clientOrigin}`);
 });

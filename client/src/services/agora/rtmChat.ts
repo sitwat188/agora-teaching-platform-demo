@@ -12,6 +12,14 @@ export type ChatMessage = {
   ts: number;
 };
 
+export type RtmSignalMessage = {
+  type: string;
+  fromUid: number;
+  fromName: string;
+  payload?: unknown;
+  ts: number;
+};
+
 export class RtmChatService {
   private client: RtmClient | null = null;
   private channel: RtmChannel | null = null;
@@ -24,6 +32,7 @@ export class RtmChatService {
     channelName: string;
     displayName: string;
     onMessage: (msg: ChatMessage) => void;
+    onSignal?: (signal: RtmSignalMessage) => void;
   }): Promise<void> {
     await this.disconnect();
     this.client = AgoraRTM.createInstance(params.appId);
@@ -38,10 +47,20 @@ export class RtmChatService {
     this.channel.on("ChannelMessage", (message, memberId) => {
       const text = message.text;
       if (!text) return;
-      let payload: { n?: string; t?: string };
+      let payload: { n?: string; t?: string; __kind?: string; type?: string; p?: unknown; ts?: number };
       try {
         payload = JSON.parse(text) as { n?: string; t?: string };
       } catch {
+        return;
+      }
+      if (payload.__kind === "signal" && payload.type && params.onSignal) {
+        params.onSignal({
+          type: payload.type,
+          fromUid: Number(memberId),
+          fromName: payload.n || memberId,
+          payload: payload.p,
+          ts: payload.ts ?? Date.now(),
+        });
         return;
       }
       params.onMessage({
@@ -58,6 +77,18 @@ export class RtmChatService {
     if (!this.channel) return;
     const payload = JSON.stringify({ n: displayName, t: text });
     await this.channel.sendMessage({ text: payload });
+  }
+
+  async sendSignal(displayName: string, type: string, payload?: unknown): Promise<void> {
+    if (!this.channel) return;
+    const body = JSON.stringify({
+      __kind: "signal",
+      type,
+      p: payload,
+      n: displayName,
+      ts: Date.now(),
+    });
+    await this.channel.sendMessage({ text: body });
   }
 
   async disconnect(): Promise<void> {
